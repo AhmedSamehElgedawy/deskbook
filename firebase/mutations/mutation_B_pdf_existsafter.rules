@@ -1,0 +1,239 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function slotMs() { return 1800000; }
+    function maxSlots() { return 8; }
+    function maxImageChars() { return 200000; }
+    function maxImages() { return 5; }
+    function maxTotalImageChars() { return 900000; }
+
+    function imageOk(l, i) {
+      return l.size() <= i || (l[i] is string && l[i].size() <= maxImageChars());
+    }
+    function imageChars(l, i) {
+      return l.size() > i ? l[i].size() : 0;
+    }
+    function imagesOk(l) {
+      return l is list && l.size() <= maxImages()
+          && imageOk(l, 0) && imageOk(l, 1) && imageOk(l, 2) && imageOk(l, 3) && imageOk(l, 4)
+          && imageChars(l, 0) + imageChars(l, 1) + imageChars(l, 2)
+             + imageChars(l, 3) + imageChars(l, 4) <= maxTotalImageChars();
+    }
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function ownsOffice(officeId) {
+      return get(/databases/$(database)/documents/offices/$(officeId)).data.owner_id
+          == request.auth.uid;
+    }
+
+    match /users/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+
+      allow create: if signedIn() && request.auth.uid == uid
+          && request.resource.data.keys().hasOnly(['name', 'email', 'role', 'created_at'])
+          && request.resource.data.keys().hasAll(['name', 'email', 'role', 'created_at'])
+          && request.resource.data.name is string
+          && request.resource.data.email is string
+          && request.resource.data.role in ['user', 'owner']
+          && request.resource.data.created_at is timestamp;
+
+      allow update: if signedIn() && request.auth.uid == uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'email']);
+
+      allow delete: if false;
+    }
+
+    function validOfficeShape(o) {
+      return o.keys().hasOnly(['name', 'address', 'owner_id', 'opening_time', 'closing_time', 'time_zone'])
+          && o.keys().hasAll(['name', 'address', 'owner_id', 'opening_time', 'closing_time'])
+          && o.name is string && o.name.size() >= 1 && o.name.size() <= 80
+          && o.address is string && o.address.size() >= 1 && o.address.size() <= 200
+          && o.owner_id is string
+          && o.opening_time is string && o.opening_time.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')
+          && o.closing_time is string && o.closing_time.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')
+          && o.opening_time < o.closing_time
+          && (!('time_zone' in o) || (o.time_zone is string && o.time_zone.size() <= 64));
+    }
+
+    match /offices/{officeId} {
+      allow read: if signedIn();
+
+      allow create: if signedIn()
+          && validOfficeShape(request.resource.data)
+          && request.resource.data.owner_id == request.auth.uid;
+
+      allow update: if signedIn()
+          && resource.data.owner_id == request.auth.uid
+          && request.resource.data.owner_id == resource.data.owner_id
+          && validOfficeShape(request.resource.data);
+
+      allow delete: if false;
+    }
+
+    function maxPricePerHour() { return 100000; }
+
+    function validRoomShape(r) {
+      return r.keys().hasOnly(['office_id', 'name', 'type', 'capacity', 'amenities', 'is_active', 'image_base64', 'images_base64', 'price_per_hour'])
+          && r.keys().hasAll(['office_id', 'name', 'type', 'capacity', 'amenities', 'is_active'])
+          && r.office_id is string
+          && r.name is string && r.name.size() > 0
+          && r.type in ['desk', 'meeting_room']
+          && r.capacity is int && r.capacity >= 1
+          && r.amenities is list
+          && r.is_active is bool
+          && (!('image_base64' in r)
+              || (r.image_base64 is string && r.image_base64.size() <= maxImageChars()))
+          && (!('images_base64' in r) || imagesOk(r.images_base64))
+          && (!('image_base64' in r) || !('images_base64' in r))
+          && (!('price_per_hour' in r)
+              || (r.price_per_hour is int && r.price_per_hour >= 0 && r.price_per_hour <= maxPricePerHour()));
+    }
+
+    match /rooms/{roomId} {
+      allow read: if signedIn();
+
+      allow create: if signedIn()
+          && validRoomShape(request.resource.data)
+          && ownsOffice(request.resource.data.office_id);
+
+      allow update: if signedIn()
+          && validRoomShape(request.resource.data)
+          && request.resource.data.office_id == resource.data.office_id
+          && ownsOffice(resource.data.office_id);
+
+      allow delete: if false;
+    }
+
+    function bookingFields() {
+      return ['user_id', 'room_id', 'office_id', 'start_time', 'end_time',
+              'slot_count', 'slot_ids', 'status', 'created_at', 'cancelled_at'];
+    }
+
+    function roomBookable(d) {
+      let r = get(/databases/$(database)/documents/rooms/$(d.room_id)).data;
+      return r.is_active == true && r.office_id == d.office_id;
+    }
+
+    function slotClaimed(d, bookingId, k) {
+      return k >= d.slot_count
+          || (d.slot_ids[k] == d.room_id + '_' + string(d.start_time.toMillis() + k * slotMs())
+              && existsAfter(/databases/$(database)/documents/slots/$(d.slot_ids[k])));
+    }
+
+    function allSlotsClaimed(d, bookingId) {
+      return slotClaimed(d, bookingId, 0) && slotClaimed(d, bookingId, 1)
+          && slotClaimed(d, bookingId, 2) && slotClaimed(d, bookingId, 3)
+          && slotClaimed(d, bookingId, 4) && slotClaimed(d, bookingId, 5)
+          && slotClaimed(d, bookingId, 6) && slotClaimed(d, bookingId, 7);
+    }
+
+    function validBookingCreate(bookingId) {
+      let d = request.resource.data;
+      return signedIn()
+          && d.keys().hasOnly(bookingFields())
+          && d.keys().hasAll(bookingFields())
+          && d.user_id == request.auth.uid
+          && d.status == 'confirmed'
+          && d.cancelled_at == null
+          && d.room_id is string
+          && d.office_id is string
+          && d.created_at is timestamp
+          && d.start_time is timestamp
+          && d.end_time is timestamp
+          && d.start_time.nanos() == 0
+          && d.end_time.nanos() == 0
+          && d.start_time.toMillis() % slotMs() == 0
+          && d.start_time > request.time
+          && d.end_time > d.start_time
+          && d.slot_count is int
+          && d.slot_count >= 1
+          && d.slot_count <= maxSlots()
+          && d.end_time.toMillis() - d.start_time.toMillis() == d.slot_count * slotMs()
+          && d.slot_ids is list
+          && d.slot_ids.size() == d.slot_count
+          && roomBookable(d)
+          && allSlotsClaimed(d, bookingId);
+    }
+
+    function slotGone(old, k) {
+      return k >= old.slot_count
+          || !existsAfter(/databases/$(database)/documents/slots/$(old.slot_ids[k]));
+    }
+
+    function allSlotsGone(old) {
+      return slotGone(old, 0) && slotGone(old, 1) && slotGone(old, 2) && slotGone(old, 3)
+          && slotGone(old, 4) && slotGone(old, 5) && slotGone(old, 6) && slotGone(old, 7);
+    }
+
+    function cancellerAllowed(old) {
+      return (request.auth.uid == old.user_id && old.start_time > request.time)
+          || (ownsOffice(old.office_id) && old.end_time > request.time);
+    }
+
+    function validCancel() {
+      let old = resource.data;
+      let upd = request.resource.data;
+      return signedIn()
+          && old.status == 'confirmed'
+          && upd.status == 'cancelled'
+          && upd.diff(old).affectedKeys().hasOnly(['status', 'cancelled_at'])
+          && upd.cancelled_at is timestamp
+          && cancellerAllowed(old)
+          && allSlotsGone(old);
+    }
+
+    match /bookings/{bookingId} {
+      allow read: if signedIn()
+          && (resource.data.user_id == request.auth.uid || ownsOffice(resource.data.office_id));
+
+      allow create: if validBookingCreate(bookingId);
+      allow update: if validCancel();
+      allow delete: if false;
+    }
+
+    function slotMatchesBooking(s, slotId) {
+      let b = getAfter(/databases/$(database)/documents/bookings/$(s.booking_id)).data;
+      return b.status == 'confirmed'
+          && b.room_id == s.room_id
+          && b.user_id == s.user_id
+          && s.start_time >= b.start_time
+          && s.start_time < b.end_time
+          && slotId in b.slot_ids;
+    }
+
+    function validSlotCreate(slotId) {
+      let s = request.resource.data;
+      return signedIn()
+          && s.keys().hasOnly(['room_id', 'booking_id', 'user_id', 'start_time'])
+          && s.keys().hasAll(['room_id', 'booking_id', 'user_id', 'start_time'])
+          && s.room_id is string
+          && s.booking_id is string
+          && s.start_time is timestamp
+          && s.start_time.nanos() == 0
+          && s.start_time.toMillis() % slotMs() == 0
+          && slotId == s.room_id + '_' + string(s.start_time.toMillis())
+          && s.user_id == request.auth.uid
+          && slotMatchesBooking(s, slotId);
+    }
+
+    function validSlotDelete(slotId) {
+      let s = resource.data;
+      let b = getAfter(/databases/$(database)/documents/bookings/$(s.booking_id)).data;
+      return b.status == 'cancelled'
+          && b.room_id == s.room_id
+          && slotId in b.slot_ids;
+    }
+
+    match /slots/{slotId} {
+      allow read: if signedIn();
+      allow create: if validSlotCreate(slotId);
+      allow update: if false;
+      allow delete: if signedIn() && validSlotDelete(slotId);
+    }
+  }
+}
